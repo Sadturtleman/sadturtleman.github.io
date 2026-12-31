@@ -5,11 +5,11 @@ categories: [개발, 안드로이드]
 tags: [android, image, oom, bitmap, exif, performance]
 ---
 
-"갤러리에서 사진 하나 골라 업로드했을 뿐인데 저사양 기기에서 앱이 죽어요." 사용자가 고른 이미지를 서버로 올리는 흔한 기능에서, 무심코 짠 코드가 OutOfMemoryError의 원인이 되는 경우가 많습니다. 이 글은 제가 작업 중인 안드로이드 앱([RuleUp-ASM/Android](https://github.com/RuleUp-ASM/Android))에서 이미지 업로드 경로를 손보며 정리한 내용입니다. 원본을 통째로 읽으면 왜 위험한지, 다운샘플과 방향 보정, 압축으로 어떻게 안전하게 읽는지를 다룹니다. 읽고 나면 업로드 전 이미지를 읽는 함수 하나를 어떻게 짜야 하는지가 남습니다.
+갤러리에서 고른 4MB짜리 JPEG 사진 한 장을 그대로 `Bitmap`으로 디코드하면 앱 힙 메모리는 4MB가 아니라 약 48MB가 한 번에 소모된다. 4,000×3,000 픽셀 해상도에 픽셀당 4바이트(`ARGB_8888`)가 곱해지기 때문이다. [RuleUp-ASM/Android](https://github.com/RuleUp-ASM/Android)의 인증 사진 업로드 경로를 점검하다가 원본 스트림을 통째로 메모리에 올리던 코드를 걷어내고, 해상도 선조회와 다운샘플링, EXIF 회전 보정, JPEG 재압축을 거치도록 다시 작성했다.
 
-## 무엇이 문제인가: `readBytes()`의 함정
+## `readBytes()`와 원본 디코딩이 저사양 기기를 죽이는 이유
 
-content URI에서 이미지를 읽어 멀티파트로 올리는 가장 짧은 코드는 보통 이렇게 생겼습니다.
+`ContentResolver`에서 이미지 URI를 받아 멀티파트 업로드용 바이트 배열로 바꿀 때 가장 쉽게 짜는 코드는 아래와 같다.
 
 ```kotlin
 // 안티패턴: 원본 바이트를 통째로 힙에 적재
@@ -20,20 +20,19 @@ suspend fun read(uri: Uri): ByteArray =
     }
 ```
 
-문제는 `readBytes()` 가 파일 원본 전체를 메모리에 올린다는 점입니다. 요즘 스마트폰 카메라 원본은 한 장에 4,000×3,000 픽셀, 파일로 5~15MB에 이릅니다. 서버로 보내려고 `Bitmap` 으로 디코드하는 순간에는 파일 크기가 아니라 픽셀 수 × 4바이트(ARGB_8888)만큼의 힙이 필요합니다.
+요즘 스마트폰 카메라 원본은 한 장에 4,000×3,000 픽셀, 파일 용량만 5~15MB에 달한다. `readBytes()`는 이 원본 파일 전체를 힙의 연속된 `ByteArray`로 올리고, 여기에 리사이즈나 가공을 하려고 원본 그대로 `Bitmap` 디코딩까지 거치면 파일 압축이 풀리면서 픽셀 수 × 4바이트만큼의 힙을 추가로 요구한다.
 
 ```text
 4000 × 3000 × 4 byte ≈ 48 MB  (JPEG 파일은 4MB라도, 디코드된 비트맵은 48MB)
 ```
 
-앱에 할당된 힙이 넉넉하지 않은 저사양 기기에서는 이 한 장으로 OOM이 터집니다. 파일이 작아 보여도 디코드된 픽셀은 훨씬 큽니다.
+가용 힙 상한이 빡빡한 저사양 단말에서는 이미 떠 있는 이전 화면 비트맵들 위에 이 48MB 할당이 겹치는 순간 곧바로 `OutOfMemoryError`가 터진다. 습관 인증 사진이나 프로필 업로드에 4,000px 원본 해상도가 필요한 경우는 거의 없고 대개 긴 변 기준 1,080~1,920px이면 충분하다.
 
-> 업로드 품질에 4,000px 원본이 필요한 서비스는 거의 없습니다. 대부분 긴 변 1,080~1,920px면 충분하고, 나머지는 대역폭 낭비입니다.
-{: .prompt-info }
+## `inJustDecodeBounds`로 크기만 먼저 읽고 다운샘플링하기
 
-## 해법 1: 크기부터 읽고 다운샘플하기
+큰 비트맵을 일단 힙에 올린 뒤 `Bitmap.createScaledBitmap`으로 줄이면 피크 메모리는 하나도 줄지 않는다. 디코드 시점부터 축소된 픽셀만 메모리에 올리려면 `BitmapFactory.Options`의 두 옵션을 조합해야 한다.
 
-`BitmapFactory` 에는 픽셀을 올리지 않고 크기만 먼저 읽는 옵션이 있습니다. `inJustDecodeBounds = true` 로 원본 해상도만 알아낸 뒤, 2의 거듭제곱인 `inSampleSize` 로 다운샘플해서 디코드합니다.
+먼저 `inJustDecodeBounds = true`로 픽셀 할당 없이 원본 가로세로 해상도만 읽어 온 뒤, 긴 변이 목표 크기 이하로 들어오는 2의 거듭제곱 배수(`inSampleSize`)를 계산한다.
 
 ```kotlin
 // 긴 변이 target 이하가 되는 최소 2의 거듭제곱 배수
@@ -48,13 +47,15 @@ private fun computeInSampleSize(width: Int, height: Int, target: Int): Int {
 }
 ```
 
-`inSampleSize = 4` 면 가로와 세로가 각각 1/4로 줄어 픽셀 수는 1/16이 됩니다. 48MB짜리가 3MB로 내려오는 셈이죠. 이 축소는 디코드 시점에 일어납니다. 큰 비트맵을 먼저 만든 뒤 줄이는 것이 아니라, 애초에 작은 비트맵만 힙에 올립니다.
+`inSampleSize = 4`가 걸리면 가로와 세로가 각각 1/4로 줄어들어 총 픽셀 수는 1/16이 된다. 48MB가 필요하던 원본이 처음부터 3MB짜리 비트맵으로만 힙에 올라오는 셈이다.
 
-## 해법 2: EXIF 회전이라는 함정
+## 직접 디코드할 때 따라오는 EXIF 사진 눕힘 문제
 
-`BitmapFactory.decodeStream` 은 EXIF 방향 정보를 반영하지 않습니다. 카메라로 세로로 찍은 사진은 픽셀이 가로로 저장되고 90도 돌려서 보라는 방향 태그만 붙어 있는 경우가 많습니다. 다운샘플 디코드는 이 태그를 무시하므로 업로드된 사진이 옆으로 누워 버립니다.
+원본 바이트를 `readBytes()`로 그대로 서버에 던질 때는 느끼지 못하다가, 클라이언트에서 `BitmapFactory.decodeStream`으로 다시 디코딩해 올리는 순간 반드시 마주치는 부작용이 있다. 세로로 찍은 사진이 서버에 올라간 뒤 옆으로 90도 누워 버리는 현상이다.
 
-`readBytes()` 로 원본 바이트를 그대로 올릴 때는 서버나 뷰어가 EXIF를 해석해 줬습니다. 우리가 픽셀을 다시 디코드하는 순간 그 책임이 넘어옵니다. 방향 태그를 읽어 회전과 반전을 직접 적용해야 합니다.
+대부분의 스마트폰 카메라 앱은 세로 촬영 시 픽셀 데이터 자체는 센서 방향 그대로(가로) 저장하고, 파일 헤더의 EXIF 메타데이터에만 '90도 회전해서 표시하라'는 방향 태그를 기록해 둔다. 원본 파일을 통째로 올릴 때는 그 태그가 살아 있어 뷰어가 알아서 돌려 보여 주지만, `BitmapFactory.decodeStream`은 EXIF 태그를 무시한 채 날것의 픽셀만 읽고 새로 `compress`할 때 기존 EXIF 헤더도 날아간다.
+
+결국 디코딩을 클라이언트가 맡는 순간 EXIF 방향 태그를 직접 읽어 회전과 반전 행렬(`Matrix`)을 적용해 주어야 한다(표준 `android.media.ExifInterface`의 `InputStream` 생성자는 API 24부터 지원되므로 `minSdk`가 24 이상이면 별도 의존성 없이 바로 쓸 수 있다).
 
 ```kotlin
 private fun Bitmap.applyExifOrientation(orientation: Int): Bitmap {
@@ -71,12 +72,9 @@ private fun Bitmap.applyExifOrientation(orientation: Int): Bitmap {
 }
 ```
 
-> `android.media.ExifInterface` 의 `InputStream` 생성자는 API 24부터 쓸 수 있습니다. minSdk가 그 이상이면 별도 라이브러리 없이 바로 씁니다.
-{: .prompt-tip }
+## 다섯 단계를 묶은 최종 업로드 읽기 함수
 
-## 전체 파이프라인
-
-크기 조회, 다운샘플 디코드, 방향 보정, JPEG 압축으로 이어지는 흐름은 이렇습니다.
+해상도 조회, 다운샘플 디코드, EXIF 방향 추출 및 회전, JPEG 압축과 비트맵 해제로 이어지는 전체 파이프라인은 다음과 같다.
 
 <iframe src="/assets/diagrams/2026-07-03-android-image-upload-downscale-oom.html"
         title="업로드 전 이미지 읽기 파이프라인 다이어그램"
@@ -86,7 +84,7 @@ private fun Bitmap.applyExifOrientation(orientation: Int): Bitmap {
 > 잘려 보이면 [전체 화면으로 열기](/assets/diagrams/2026-07-03-android-image-upload-downscale-oom.html).
 {: .prompt-tip }
 
-이 다섯 단계를 하나의 함수로 묶으면 아래와 같습니다. 원본 URI를 세 번 여는 이유는 크기 조회와 픽셀 디코드, EXIF 읽기가 각각 스트림을 소비하기 때문입니다. 어느 단계도 원본 전체 픽셀을 힙에 올리지 않습니다.
+`InputStream`은 한 번 읽으면 스트림 포인터가 끝으로 이동하므로, 크기 조회와 실제 픽셀 디코드, EXIF 헤더 파싱 단계마다 `openInputStream(uri)`을 새로 열어 `use` 블록으로 닫아 준다. 어느 단계에서도 4,000×3,000 원본 전체 픽셀이 힙에 올라가지 않는다.
 
 ```kotlin
 suspend fun read(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
@@ -120,17 +118,7 @@ suspend fun read(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
 }
 ```
 
-> `Bitmap` 은 GC가 즉시 회수하지 않는 큰 객체입니다. 다 쓴 비트맵은 `recycle()` 로 명시적으로 놓아주는 편이 저사양 기기에서 안전합니다. 회전으로 새 비트맵을 만들었다면 원본과 새것을 둘 다 정리해야 합니다.
-{: .prompt-warning }
-
-## 정리
-
-- 파일 크기와 힙 사용량은 다르다. 디코드된 비트맵은 가로 × 세로 × 4바이트를 쓴다. 원본을 통째로 읽어 디코드하면 저사양 기기에서 OOM이 난다.
-- `inJustDecodeBounds` 로 크기만 먼저 읽고 `inSampleSize` 로 다운샘플하면 처음부터 작은 비트맵만 힙에 올린다.
-- 다운샘플 디코드는 EXIF를 무시하므로, 방향 태그를 직접 읽어 회전해야 사진이 눕지 않는다.
-- 마지막에 JPEG로 압축하면 메모리와 업로드 대역폭이 함께 줄어든다.
-
-업로드 전에 이미지를 어떻게 읽을지는 사소해 보여도 저사양 기기의 크래시율과 바로 이어집니다. 다음 단계로는 이 파이프라인을 Coil이나 Glide 같은 로더의 트랜스포메이션으로 옮기거나, 아주 큰 이미지에 대해 `BitmapRegionDecoder` 로 부분 디코딩하는 방법까지 볼 수 있습니다.
+회전이 실제로 적용됐을 때는 `Bitmap.createBitmap`이 새 비트맵 인스턴스를 반환하므로(`oriented !== decoded`), 원본 다운샘플 비트맵(`decoded`)과 회전된 비트맵(`oriented`) 양쪽 모두 압축 직후 `recycle()`을 호출해 저사양 기기에서 네이티브와 힙 메모리가 빠르게 회수되도록 정리했다. 추후 이미지 크롭이나 복잡한 변환 요구사항이 더 붙는다면 Coil이나 Glide의 디코더 파이프라인을 재사용하거나 초고해상도 파노라마 이미지 대응용 `BitmapRegionDecoder` 도입을 검토할 수 있다.
 
 ## 참고 자료
 

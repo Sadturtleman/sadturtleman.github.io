@@ -6,40 +6,15 @@ tags: [android, datastore, migration, 버전관리, kotlin]
 mermaid: true
 ---
 
-캐시 관련 작업을 끝내고 로컬에서도 QA에서도 이상 없는 걸 확인한 뒤 1.9.0 을 배포했다. 배포 직후부터 내 서재에 작품이 안 보인다는 제보가 들어왔다. 원인은 새로 짠 캐시 코드가 아니라 앱이 예전 버전에 저장해둔 값 하나였다. 이 글은 그 사고의 원인과 임시 조치, 영속 데이터에는 버전을 같이 적어야 한다는 결론까지의 기록이다.
+캐시 개편 작업을 마치고 로컬과 QA 검증까지 이상 없이 통과해 1.9.0 버전을 배포했다. 배포 직후부터 '내 서재에 작품이 하나도 안 뜬다'는 사용자 제보가 올라오기 시작했다. 방금 손댄 캐시 코드부터 의심하며 로그를 뒤졌지만 원인은 전혀 엉뚱한 곳에 있었다. 예전 버전의 앱이 기기 로컬 저장소에 적어 두고 간 정렬 키 문자열 하나였다.
 
-## 무슨 일이 있었나
+## 신규 설치 QA에서는 절대 안 잡혔던 원인
 
-정렬 기준은 사용자가 앱을 껐다 켜도 유지돼야 하는 값이라, [Preferences DataStore](https://developer.android.com/topic/libraries/architecture/datastore) 에 저장하고 있었다. 기존 명세는 `recent`, `old` 두 개였다.
+서재의 정렬 기준은 앱을 종료했다가 다시 켜도 유지돼야 해서 [Preferences DataStore](https://developer.android.com/topic/libraries/architecture/datastore)에 문자열로 저장하고 있었다. 1.9.0 이전 버전까지는 정렬 키 명세가 `recent`, `old` 두 가지였다.
 
-1.9.0 에서 정렬 타입 명세가 바뀌었다. 이미 설치된 기기의 DataStore 에는 구 버전 키인 `old` 가 그대로 남아 있었고, 앱은 그 값을 읽어 서버에 실어 보냈다. 서버는 신 명세에 없는 정렬 키를 받았고, 적재된 컬럼 값이 명세와 맞지 않아 목록 응답이 정상적으로 내려오지 않았다.
+1.9.0에서 서버와 맞춰 정렬 타입 명세를 `latest`, `oldest`로 변경하면서 코드 안의 `enum`만 고치고 이미 사용자 기기 디스크에 적혀 있던 문자열은 미처 챙기지 못했다. 기존 버전을 쓰던 사용자가 1.9.0으로 업데이트하자 DataStore에 남아 있던 구버전 키 `old`가 그대로 읽혀 API 파라미터로 실려 나갔고, 신 명세만 허용하던 서버에서 조회가 실패하며 목록 응답이 정상적으로 내려오지 않았다.
 
-더 고약한 건 화면이었다. UI 레이어에 방어적 코딩이 들어가 있어서, 알 수 없는 값이 오면 `old` 를 등록 오래된 순으로 매핑해 정렬 상태를 그려줬다. 화면상으로는 아무 문제가 없어 보였다. 실제로 실패한 건 네트워크 요청 쪽이었는데, 그 실패는 조용히 빈 목록으로 흘러들어왔다.
-
-<iframe src="/assets/diagrams/2026-08-16-datastore-stale-key-versioning.html"
-        title="구버전 저장값이 빈 목록으로 이어지는 순서 다이어그램"
-        loading="lazy" width="100%" height="620"
-        style="border:1px solid var(--main-border-color); border-radius:6px;"></iframe>
-
-> 잘려 보이면 [전체 화면으로 열기](/assets/diagrams/2026-08-16-datastore-stale-key-versioning.html).
-{: .prompt-tip }
-
-> 신규 설치 기기에는 저장된 값이 없어서 기본값이 들어간다. 그래서 개발과 QA 환경에서는 재현되지 않았다. 업데이트 설치 경로를 테스트하지 않으면 이 부류의 버그는 배포 직후에만 모습을 드러낸다.
-{: .prompt-warning }
-
-## 진짜 원인은 코드보다 오래 사는 데이터였다
-
-이번 사고의 교훈을 한 줄로 줄이면 이렇다.
-
-> **코드는 배포하면 전부 교체되지만, 저장된 데이터는 교체되지 않는다.**
-
-앱 코드는 업데이트되는 순간 전부 신 버전이다. 하지만 DataStore와 SharedPreferences, Room, 파일 캐시에 들어 있는 값은 몇 년 전 버전의 앱이 쓴 그대로 남아 있다. 영속 저장소는 여러 버전의 앱이 남긴 값이 섞여 있는 공간이고, 새 코드는 그 값을 신뢰할 수 없는 외부 입력으로 다뤄야 한다.
-
-나는 정렬 키를 그냥 내부 값처럼 취급했다. 명세를 바꾸면서 코드 안의 `enum` 만 바꿨고, 이미 디스크에 적힌 문자열은 손대지 않았다.
-
-## 방어적 코딩이 오히려 사고를 키웠다
-
-가장 뼈아팠던 지점이다. UI 에는 fallback 이 있었다.
+원인 파악을 더 늦춘 건 아이러니하게도 UI 레이어에 넣어 둔 방어 코드였다.
 
 ```kotlin
 // UI 레이어: 모르는 값이 와도 화면은 그린다. 문제를 숨기는 방어다.
@@ -50,22 +25,27 @@ fun String.toSortLabel(): SortLabel = when (this) {
 }
 ```
 
-이 코드 덕분에 크래시는 나지 않았다. 대신 증상이 사라졌다. 화면은 등록 오래된 순이라고 멀쩡히 표시되는데 목록만 비어 있으니, 사용자도 나도 원인을 정렬 키로 의심하지 못했다.
+이 매핑 덕분에 크래시는 나지 않았고, 상단 정렬 필터 UI에도 '등록 오래된 순'이라고 멀쩡하게 표시됐다. 화면 표시는 정상인데 작품 목록만 텅 비어 있으니 사용자도 개발자도 처음엔 정렬 파라미터를 의심하지 못했다.
 
-방어적 코딩 자체가 나쁜 건 아니다. 문제는 방어를 UI 경계에만 두고 네트워크 경계에는 두지 않은 것이다. 값이 API 요청으로 바깥에 나가는 지점에는 방어가 아니라 변환이나 실패가 있어야 했다.
+<iframe src="/assets/diagrams/2026-08-16-datastore-stale-key-versioning.html"
+        title="구버전 저장값이 빈 목록으로 이어지는 순서 다이어그램"
+        loading="lazy" width="100%" height="620"
+        style="border:1px solid var(--main-border-color); border-radius:6px;"></iframe>
 
-- UI 경계에서는 관대하게 처리해 사용자에게 화면은 보여준다.
-- 네트워크 경계에서는 엄격하게 처리해 신 명세로 매핑하거나, 매핑할 수 없으면 기본값으로 강제한다.
+> 잘려 보이면 [전체 화면으로 열기](/assets/diagrams/2026-08-16-datastore-stale-key-versioning.html).
+{: .prompt-tip }
 
-## 조치 1. 급한 불은 서버에서 껐다
+개발 환경과 QA에서 이 문제를 놓친 이유도 명확했다. 새로 앱을 설치한 기기에는 DataStore에 저장된 값이 없어 새 기본값(`latest`)이 들어갔기 때문이다. 이전 버전 앱에서 데이터를 쌓은 뒤 새 버전 APK를 덮어쓰는 업데이트 설치 시나리오를 돌리지 않으면 배포 직전까지 절대 드러나지 않는 버그였다.
 
-핫픽스는 구 키를 서버에서 임시로 받아주는 방향으로 진행했다. 앱 배포는 심사 + 사용자 업데이트까지 시간이 걸리지만, 서버는 즉시 반영되기 때문이다. 장애 대응으로는 맞는 선택이었다고 생각한다.
+앱 바이너리는 업데이트와 동시에 새 코드로 통째로 교체되지만, DataStore나 SharedPreferences, Room, 파일 캐시에 적힌 데이터는 몇 달 전 버전이 남긴 형태 그대로 살아남는다. UI 표시 계층에서는 알 수 없는 값에 관대하게 폴백하더라도, 저장소에서 값을 읽어 외부 API 요청으로 내보내는 경계에서는 반드시 현행 명세로 변환하거나 검증을 거쳤어야 했다.
 
-다만 이건 부채다. 서버에 구 명세가 남는 순간 언제 지워도 되는지가 영원히 애매해진다. 그래서 임시 조치를 넣을 때 제거 조건을 같이 적어둬야 한다. 예를 들면 구 키 요청 비율이 0.1% 미만으로 떨어지고 최소 지원 버전이 1.9.0 이상이 되면 제거한다는 식이다.
+## 서버 임시 호환 처리와 클라이언트 매핑 수정
 
-## 조치 2. 나가기 전에 매핑한다
+당장 장애를 멈추는 급한 불은 백엔드에서 먼저 껐다. 앱 핫픽스는 스토어 심사와 사용자 수동 업데이트까지 시차가 생기지만 서버 배포는 즉시 반영되기 때문에, 서버가 구버전 키(`recent`, `old`)도 임시로 받아 매핑해 주도록 조치했다.
 
-앱 쪽 정공법은 저장값을 읽은 직후, API로 나가기 전에 신 키로 변환하는 것이다.
+대신 서버에 레거시 허용 분기를 영구히 남겨 두면 나중에 아무도 지우지 못하는 기술 부채가 되므로, 구 키 유입 비율이 전체 요청의 0.1% 미만으로 떨어지고 앱 최소 지원 버전이 1.9.0 이상으로 올라가면 해당 분기를 걷어낸다는 제거 조건을 함께 정해 두었다.
+
+클라이언트 핫픽스에서는 DataStore에서 읽은 원시 문자열이 API 호출부로 곧장 흘러가지 못하도록 도메인 `enum` 변환 함수를 단일 관문으로 세웠다.
 
 ```kotlin
 enum class SortType(val apiKey: String) {
@@ -87,11 +67,11 @@ enum class SortType(val apiKey: String) {
 }
 ```
 
-`entries` 는 Kotlin 1.9 부터 쓸 수 있는 [enum 항목 목록](https://kotlinlang.org/docs/enum-classes.html) 접근 방식이다. 저장소에서 읽은 문자열이 그대로 API 요청에 흘러가는 경로를 없애는 것이 목적이다.
+Kotlin 1.9부터 표준으로 들어온 [`entries`](https://kotlinlang.org/docs/enum-classes.html)로 현행 키를 먼저 찾고, 없으면 `LEGACY` 맵으로 변환한 뒤, 그마저 매칭되지 않는 오염된 문자열이면 기본값(`LATEST`)으로 강제한다.
 
-## 앞으로는 저장할 때 스키마 버전을 같이 적는다
+## DataStore에 스키마 버전과 공식 `DataMigration` 붙이기
 
-이번 일을 겪고 내린 결론은 이렇다. DataStore든 SharedPreferences든 로컬 DB든, 값만 저장하지 말고 그 값을 쓴 스키마 버전을 같이 저장한다. 읽을 때 버전이 다르면 마이그레이션하고, 마이그레이션 규칙이 없으면 버리고 기본값을 쓴다.
+이번 장애를 수습하면서 로컬 키-값 저장소를 다루는 기준을 바꿨다. Room 데이터베이스는 `@Database(version = ...)` 숫자를 올리고 [Migration](https://developer.android.com/training/data-storage/room/migrating-db-versions)을 등록하지 않으면 런타임에 즉시 예외를 던져 개발자가 마이그레이션 누락을 모르고 지나갈 수 없게 강제한다. 반면 DataStore 같은 키-값 저장소에는 그런 강제 장치가 없으니 데이터 자체에 스키마 버전 번호를 함께 기록해 관리하기로 했다.
 
 ```mermaid
 flowchart TD
@@ -107,7 +87,7 @@ flowchart TD
     H --> E
 ```
 
-DataStore 에는 이걸 위한 공식 훅이 있다. `DataStore` 를 만들 때 `migrations` 에 [`DataMigration`](https://developer.android.com/reference/kotlin/androidx/datastore/core/DataMigration) 을 넘기면 첫 읽기나 쓰기 이전에 한 번 실행된다. 읽는 쪽마다 방어 코드를 흩뿌리는 것보다 안전하다.
+읽는 호출부마다 변환 코드를 흩뿌리는 대신, DataStore 생성 시점에 공식 훅인 [`DataMigration`](https://developer.android.com/reference/kotlin/androidx/datastore/core/DataMigration)을 등록하면 첫 읽기나 쓰기가 일어나기 전에 마이그레이션과 저장이 단 한 번 원자적으로 실행된다(`SharedPreferences`에서 이전할 때도 직접 읽지 않고 [`SharedPreferencesMigration`](https://developer.android.com/reference/kotlin/androidx/datastore/migrations/SharedPreferencesMigration)을 쓰면 된다).
 
 ```kotlin
 private val SORT_ORDER = stringPreferencesKey("sort_order")
@@ -141,24 +121,9 @@ val Context.settings: DataStore<Preferences> by preferencesDataStore(
 )
 ```
 
-앱 `versionCode` 를 그대로 넣어도 되지만 나는 데이터 스키마 전용 버전을 따로 두는 쪽을 권한다. 앱 버전은 데이터와 무관하게 매 릴리스마다 올라가서 마이그레이션이 매번 도는 낭비가 생긴다. 앱 버전은 [versionCode / versionName 문서](https://developer.android.com/studio/publish/versioning) 대로 릴리스 식별에 쓰고, 저장소는 자기 스키마 번호를 따로 관리하면 된다.
+이때 버전 값으로 앱의 `versionCode`를 그대로 쓰지 않고 저장소 전용 `CURRENT_SCHEMA` 상수를 따로 둔 데는 이유가 있다. [앱 `versionCode`](https://developer.android.com/studio/publish/versioning)는 저장 포맷과 무관한 단순 UI 수정 릴리스마다 매번 올라가기 때문에, 그걸 기준으로 삼으면 업데이트할 때마다 불필요한 마이그레이션 쓰기가 돌게 된다.
 
-Room이 이미 이 모델을 쓴다. `@Database(version = ...)` 를 올리고 [Migration](https://developer.android.com/training/data-storage/room/migrating-db-versions) 을 주지 않으면 앱이 바로 크래시한다. 조용히 잘못된 값을 흘려보내는 대신 개발자가 마이그레이션을 인지하게 만드는 설계다. 키-값 저장소에는 그런 강제가 없으니 규율은 내가 만들어야 한다.
-
-> `SharedPreferences` 에서 넘어오는 경우라면 [`SharedPreferencesMigration`](https://developer.android.com/reference/kotlin/androidx/datastore/migrations/SharedPreferencesMigration) 이 이미 준비돼 있다. 직접 읽어 옮기지 말 것.
-{: .prompt-tip }
-
-## 다음부터 지킬 것
-
-1. 영속 저장소의 값은 외부 입력이다. 파싱하고 검증한 뒤에 쓴다.
-2. 저장할 때 스키마 버전을 같이 저장한다. 버전이 다르면 마이그레이션하거나 버린다.
-3. 명세를 바꿀 때는 이미 저장된 값을 체크리스트에 올린다. enum만 바꾸고 끝내지 않는다.
-4. 방어적 코딩은 사용자에게 보이는 경계에만 둔다. 값이 시스템 밖으로 나가는 경계에서는 매핑하거나 실패시킨다.
-5. QA 시나리오에 이전 버전에서 업데이트하는 경로를 넣는다. 신규 설치만 테스트하면 이 버그는 놓친다.
-6. 임시 조치에는 제거 조건을 같이 적는다.
-7. 위험한 명세 변경은 [단계적 출시](https://support.google.com/googleplay/android-developer/answer/6346149)로 노출 범위를 먼저 좁힌다.
-
-캐시를 새로 만드는 작업이었는데 발목을 잡은 건 몇 달 전 버전이 남긴 문자열 하나였다. 앞으로 로컬에 뭔가를 저장할 일이 있으면 값보다 먼저 버전을 어디에 적을지부터 정하려고 한다.
+이후 팀 배포 체크리스트에도 두 가지를 추가했다. 로컬 저장값이나 API 파라미터 명세가 바뀌는 릴리스에서는 반드시 구버전 APK 위에 신버전을 덮어쓰는 업데이트 QA를 거치고, 영향 범위가 큰 변경은 Google Play의 [단계적 출시](https://support.google.com/googleplay/android-developer/answer/6346149)로 소수 비율에서 먼저 이상 징후를 확인한 뒤 전체로 넓히기로 했다.
 
 ## 참고 자료
 
